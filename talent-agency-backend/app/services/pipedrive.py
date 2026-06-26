@@ -1,4 +1,5 @@
 import logging
+import unicodedata
 from typing import Dict, List, Optional
 
 import httpx
@@ -13,6 +14,7 @@ class PipedriveClient:
         self.base_url = "https://api.pipedrive.com/v1"
         self.api_token = settings.PIPEDRIVE_API_TOKEN
         self._label_cache: Optional[Dict[int, str]] = None
+        self._person_label_cache: Optional[Dict[int, str]] = None
 
     async def get_deal_labels(self) -> Dict[int, str]:
         if self._label_cache is not None:
@@ -35,6 +37,29 @@ class PipedriveClient:
             return label_map
         except Exception as exc:
             logger.error("Error fetching deal label fields: %s", exc)
+            return {}
+
+    async def get_person_labels(self) -> Dict[int, str]:
+        if self._person_label_cache is not None:
+            return self._person_label_cache
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.get(
+                    f"{self.base_url}/personFields",
+                    params={"api_token": self.api_token},
+                )
+                response.raise_for_status()
+                fields = response.json().get("data") or []
+            label_map: Dict[int, str] = {}
+            for field in fields:
+                if field.get("key") == "label":
+                    for opt in field.get("options") or []:
+                        label_map[int(opt["id"])] = opt["label"]
+                    break
+            self._person_label_cache = label_map
+            return label_map
+        except Exception as exc:
+            logger.error("Error fetching person label fields: %s", exc)
             return {}
 
     async def get_deal(self, deal_id: int) -> Optional[dict]:
@@ -118,17 +143,86 @@ class PipedriveClient:
             logger.error("Error updating phone for person %s: %s", person_id, exc)
             return False
 
+    @staticmethod
+    def _normalize_label(text: str) -> str:
+        """Normaliza un nombre de label para matching tolerante.
+
+        Quita acentos, espacios, guiones y baja a minúsculas.
+        "Mariana Sánchez" → "marianasanchez"
+        "DS Y DW"         → "dsydw"
+        """
+        if not text:
+            return ""
+        nfkd = unicodedata.normalize("NFKD", text)
+        no_accents = "".join(c for c in nfkd if not unicodedata.combining(c))
+        return "".join(no_accents.lower().split()).replace("-", "").replace("_", "")
+
+    async def resolve_person_label_id(self, label_name: str) -> Optional[int]:
+        """Busca el ID del label en el catálogo de Person con matching tolerante.
+
+        Retorna None si no encuentra match. Loggea WARNING en ese caso para que
+        el equipo pueda unificar el catálogo de Person si aparece un talento nuevo.
+        """
+        if not label_name:
+            return None
+        catalog = await self.get_person_labels()
+        if not catalog:
+            return None
+
+        target = self._normalize_label(label_name)
+
+        # 1) Match exacto normalizado
+        for label_id, name in catalog.items():
+            if self._normalize_label(name) == target:
+                return label_id
+
+        # 2) Match por substring (e.g. "Don Silverio y Don Wicho" contiene "DS Y DW"? no,
+        # pero "Mariana Sanchez Studio" sí contiene "Mariana Sanchez" — útil para variantes).
+        for label_id, name in catalog.items():
+            norm = self._normalize_label(name)
+            if norm and (norm in target or target in norm):
+                logger.info(
+                    "Person label '%s' matched to '%s' (id=%s) via substring",
+                    label_name, name, label_id,
+                )
+                return label_id
+
+        logger.warning(
+            "Person label '%s' not found in Person catalog. "
+            "Available: %s. Unifica el catálogo en Pipedrive Settings → Labels.",
+            label_name, list(catalog.values()),
+        )
+        return None
+
     async def update_person_label(self, person_id: int, label: str) -> bool:
+        """Actualiza la etiqueta del Person en Pipedrive.
+
+        Acepta el NOMBRE del label (no el ID). Resuelve el ID contra el catálogo
+        de Person — que es distinto del de Deal — para tolerar diferencias de
+        acento, mayúsculas, espacios, y alias entre catálogos.
+        """
         logger.debug("Updating label for person %s to '%s'", person_id, label)
+
+        label_id = await self.resolve_person_label_id(label)
+        if label_id is None:
+            logger.error(
+                "Cannot update person %s: label '%s' not in Person catalog",
+                person_id, label,
+            )
+            return False
+
         try:
             async with httpx.AsyncClient() as client:
                 response = await client.put(
                     f"{self.base_url}/persons/{person_id}",
                     params={"api_token": self.api_token},
-                    json={"label": label},
+                    json={"label": label_id},
                 )
                 response.raise_for_status()
-                logger.info("Label '%s' set on person %s", label, person_id)
+                logger.info(
+                    "Label '%s' (id=%s) set on person %s",
+                    label, label_id, person_id,
+                )
                 return True
         except Exception as exc:
             logger.error("Error updating label for person %s: %s", person_id, exc)
